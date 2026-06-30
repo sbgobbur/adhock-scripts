@@ -6,10 +6,71 @@ import json
 import csv
 import fnmatch
 
+CLEANUP_DELETED_ROLES = False
+
 DBX_TABLE_BUCKETS = "dbx_table_buckets.csv"
 
 #DLAP_BASE_DIR = "/Users/sgobbur/Work/Intuit/GIT/data-datalake/dlp-managed-policies"
 DLAP_BASE_DIR = "."
+
+# Download the latest roles.csv for both prd/e2e from below S3 buckets
+# these buckets are in dl-prd & dl-dev accounts respectively
+# s3://idp-cloudtrail-access-logs/arn-uid-mapping/YYYY-mm-dd/roles.csv               => roles-prd.csv
+# s3://idp-cloudtrail-access-logs-data-lake-e2e/arn-uid-mapping/YYYY-mm-dd/roles.csv => roles-e2e.csv
+PRD_ROLES_CSV = "roles-prd.csv"
+E2E_ROLES_CSV = "roles-e2e.csv"
+
+# Use latest dl_accounts.csv
+# https://github.intuit.com/data-datalake/data_lake_terraform/blob/develop/terraform/accounts/dl_accounts.csv
+DL_ACCOUNTS = "dl_accounts.csv"
+
+DL_acc_map = {}
+with open(DL_ACCOUNTS) as fd:
+    reader = csv.DictReader(fd)
+    for line in reader:
+        account_id = line["account_id"]
+        DL_acc_map[account_id] = line["status"]
+
+Role_arn_map = {}
+for roles_csv in [PRD_ROLES_CSV, E2E_ROLES_CSV]:
+    with open(roles_csv) as fd:
+        for line in fd:
+            role_id, role_arn = line.strip().split(',')[:2]
+            Role_arn_map[role_arn] = role_id
+
+
+def is_dl_deleted_role(role_arn):
+    global DL_acc_map
+    global Role_arn_map
+
+    if (not role_arn.startswith("arn:aws:iam::")) or \
+       (not role_arn.split('/')[0].endswith(":role")):
+        return False
+
+    account_id = role_arn.split(':')[4]
+
+    if (DL_acc_map.get(account_id, "NOT_FOUND") == "SUNSET") or \
+       ((DL_acc_map.get(account_id, "NOT_FOUND") == "AVAILABLE") and (role_arn not in Role_arn_map)):
+        return True
+
+    return False
+
+
+def cleanup_deleted_roles(principals):
+    clean_princiapls = []
+    for principal in principals:
+        if not is_dl_deleted_role(principal):
+            clean_princiapls.append(principal)
+
+    return clean_princiapls
+
+def is_deny_non_ssl_stmt(stmt):
+    if (stmt["Effect"] == "Deny") and \
+       stmt.get("Condition") and \
+       stmt["Condition"].get("Bool") and \
+       stmt["Condition"]["Bool"].get("aws:SecureTransport"):
+        return True
+    return False
 
 
 def get_stmt_attribute(stmt, attribute):
@@ -138,6 +199,7 @@ with open(DBX_TABLE_BUCKETS) as fd:
         NEW_STMTS = []
         read_only_principals = []
 
+        deny_non_ssl_stmt_added = False
 
         with open(policy_file) as fd2:
 
@@ -149,6 +211,12 @@ with open(DBX_TABLE_BUCKETS) as fd:
                 continue
 
             for stmt in stmts:
+                if is_deny_non_ssl_stmt(stmt):
+                    if not deny_non_ssl_stmt_added:
+                        NEW_STMTS.append(stmt)
+                        deny_non_ssl_stmt_added = True
+                    continue
+
                 if stmt["Effect"] == "Deny":
                     NEW_STMTS.append(stmt)
                     continue
@@ -217,6 +285,13 @@ with open(DBX_TABLE_BUCKETS) as fd:
                     resources.sort()
                     stmt["Resource"] = resources
 
+                if CLEANUP_DELETED_ROLES:
+                    principals = get_stmt_attribute(stmt, "Principal")
+                    clean_princiapls = cleanup_deleted_roles(principals)
+                    if not clean_princiapls:
+                        continue
+                    stmt["Principal"]["AWS"] = clean_princiapls
+
                 NEW_STMTS.append(stmt)
 
         # Finally add the org-level ListBucket & bucket-level GetObject stmts
@@ -226,12 +301,14 @@ with open(DBX_TABLE_BUCKETS) as fd:
         if read_only_principals:
             print(f"DEBUG: {bucket_name} granting bucket-level read-only access to {len(read_only_principals)} princiapls")
             read_only_principals.sort()
-            NEW_STMTS.append(get_read_only_stmt(bucket_name, read_only_principals))
+            if CLEANUP_DELETED_ROLES:
+                read_only_principals = cleanup_deleted_roles(read_only_principals)
+            if read_only_principals:
+                NEW_STMTS.append(get_read_only_stmt(bucket_name, read_only_principals))
 
         bucket_policy["Statement"] = NEW_STMTS
 
         with open(policy_file, "w") as fd3:
             print(json.dumps(bucket_policy, indent=2).replace('": ', '" : '), file=fd3)
-
 
 
